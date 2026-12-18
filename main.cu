@@ -88,8 +88,8 @@ __device__ __host__ static inline uint32_t BSWAP32(uint32_t x) {
 constexpr uint64_t MOD60 = 1ull << 60;
 constexpr uint64_t MASK60 = MOD60 - 1;
 
-#define CUDA_FUNCTION __device__ __forceinline__
-#define XRSR_MIX1          0xbf58476d1ce4e5b9
+#define CUDA_FUNCTION __host__ __device__ __forceinline__
+#define XRSR_MIX1         0xbf58476d1ce4e5b9
 #define XRSR_MIX2          0x94d049bb133111eb
 #define XRSR_MIX1_INVERSE  0x96de1b173f119089
 #define XRSR_MIX2_INVERSE  0x319642b2d24d8ec3
@@ -132,11 +132,11 @@ CUDA_FUNCTION static uint64_t xNextLongJ(Xoroshiro *xr)
     return ((uint64_t)a << 32) + b;
 }
 
-CUDA_FUNCTION float dot(float a, float b, float c, float d) {
+__device__ __forceinline__ float dot(float a, float b, float c, float d) {
     return __fmaf_ru(b, d, a * c);
 }
 
-CUDA_FUNCTION float lensq(float a, float b) {
+__device__ __forceinline__ float lensq(float a, float b) {
     return __fmaf_ru(b, b, a * a);
 }
 
@@ -192,6 +192,13 @@ CUDA_FUNCTION static float rng_next_float(RNG *rng) {
     return xNextFloat(&rng->internal);
 }
 
+CUDA_FUNCTION static double rng_next_double(RNG *rng) {
+    int32_t i = rng_next(rng, 26);
+    int32_t j = rng_next(rng, 27);
+    uint64_t k = ((uint64_t)i << 27) + (uint64_t)j;
+    return (double)k * (double)1.110223E-16F;
+}
+
 CUDA_FUNCTION static int rng_next_between_inclusive(RNG *rng, int i, int j) {
     return rng_next_int(rng, j - i + 1) + i;
 }
@@ -224,7 +231,13 @@ CUDA_FUNCTION static uint64_t rng_set_decoration_seed(RNG *rng, uint64_t world_s
     return k;
 }
 
-constexpr int32_t THRESH = 16;
+// constexpr int32_t THRESH = 64;
+constexpr int32_t THRESH = 36;
+
+constexpr uint64_t CORE_CHUNK_SEED = (uint64_t)-2386500757356489706ll;
+constexpr int32_t CORE_ROTATION = 2;
+constexpr int32_t CORE_YLEVEL = -50;
+constexpr uint64_t NUM_LAUNCHES = 1ull << 28;
 
 typedef __align__(16) struct {
     int32_t dx, dz, height;
@@ -255,7 +268,7 @@ CUDA_FUNCTION Offset get_position_standard(RNG *rng) {
 
 CUDA_FUNCTION bool get_large_diamond_position(RNG *rng, uint64_t chunk_seed) {
     (void)rng_set_feature_seed(rng, chunk_seed, 20, 6);
-    return (rng_next_float(rng) < 0.111111f);
+    return (rng_next_float(rng) < 1.0f / 9.0f);
 }
 
 CUDA_FUNCTION size_t count_veins(RNG *rng, const Offset &cmp, uint64_t chunk_seed) {
@@ -292,38 +305,29 @@ __constant__ int32_t cmp_offsets[4][3][2] = {
     {{0, 0}, {16, 0}, {16, 16}}
 };
 
-CUDA_FUNCTION void check(uint64_t world_seed, int32_t x, int32_t z, int32_t rotation, int32_t ylevel, Result *out) {
+__device__ __forceinline__ void check(uint64_t world_seed, int32_t x, int32_t z, Result *out) {
     size_t count = 0;
     RNG rng = rng_new();
-    
+
     #pragma unroll
     for (int32_t i = 0; i < 3; i++) {
-        int32_t *offset = offsets[rotation][i];
-        int32_t *cmp_offset = cmp_offsets[rotation][i];
+        int32_t *offset = offsets[CORE_ROTATION][i];
+        int32_t *cmp_offset = cmp_offsets[CORE_ROTATION][i];
 
-        Offset cmp = {cmp_offset[0], cmp_offset[1], ylevel};
+        Offset cmp = {cmp_offset[0], cmp_offset[1], CORE_YLEVEL};
         uint64_t c = rng_set_decoration_seed(&rng, world_seed, x + offset[0], z + offset[1]);
         count += count_veins(&rng, cmp, c);
     }
-    // Offset cmp = {0, 16, -50};
-    // uint64_t c1 = rng_set_decoration_seed(&rng, world_seed, x, z - 16);
-    // count += count_veins(&rng, cmp, c1);
 
-    // cmp = {16, 16, -50};
-    // uint64_t c2 = rng_set_decoration_seed(&rng, world_seed, x - 16, z - 16);
-    // count += count_veins(&rng, cmp, c2);
-        
-    // cmp = {16, 0, -50};
-    // uint64_t c3 = rng_set_decoration_seed(&rng, world_seed, x - 16, z);
-    // count += count_veins(&rng, cmp, c3);
-
-    if (count >= 2) {
-        // printf("candidate: %ld /tp @a %d -50 %d\n", world_seed, x, z);
-        out[atomicAdd(&result_count, 1ull)] = {
-            world_seed,
-            x,
-            z,
-        };
+    if (count >= 1) {
+        unsigned long long i = atomicAdd(&result_count, 1ull);
+        if (i < NUM_RESULTS) {
+            out[i] = {
+                world_seed,
+                x,
+                z,
+            };
+        } 
     }
 }
 
@@ -340,11 +344,11 @@ __device__ int32_t mul128div60(int64_t a, uint64_t b) {
 #endif
 }
 
-__global__ void kernel(uint64_t s, uint64_t chunk_seed, int32_t rotation, int32_t ylevel, Result *out) {
+__global__ void kernel(uint64_t s, Result *out) {
     uint64_t upper60 = (uint64_t)threadIdx.x + (uint64_t)blockDim.x * (uint64_t)blockIdx.x + s;
-    uint64_t world_seed = (upper60 << 4) | (chunk_seed & 0xF);
+    uint64_t world_seed = (upper60 << 4) | (CORE_CHUNK_SEED & 0xF);
 
-    uint64_t target = ((chunk_seed ^ world_seed) >> 4) & MASK60;
+    uint64_t target = ((CORE_CHUNK_SEED ^ world_seed) >> 4) & MASK60;
 
     Xoroshiro xr = {mix64(world_seed ^ XRSR_SILVER_RATIO), mix64((world_seed ^ XRSR_SILVER_RATIO) + XRSR_GOLDEN_RATIO)};
     uint64_t a = (xNextLongJ(&xr) | 1L);
@@ -384,74 +388,10 @@ __global__ void kernel(uint64_t s, uint64_t chunk_seed, int32_t rotation, int32_
 
     uint64_t result = (a * x + b * z) & MASK60;
     if (!(result ^ target) && x < 1875000 && x > -1875000 && z < 1875000 && z > -1875000) {
-        check(world_seed, x << 4, z << 4, rotation, ylevel, out);
+        check(world_seed, x << 4, z << 4, out);
         // printf("%lu %d %d\n", world_seed, x << 4, z << 4);
     }
 }
-
-static int32_t ylevels[] = {
-    -50, 
-    -48, 
-    -35, 
-    -50, 
-    -52, 
-    -50, 
-    -51,
-    -45, 
-    -50, 
-    -50, 
-    -40, 
-    -39, 
-    -46, 
-    -49, 
-    -50, 
-    -41
-};
-
-static int32_t rotations[] = {
-    0, 
-    0, 
-    3, 
-    1, 
-    3, 
-    0, 
-    0, 
-    2, 
-    0, 
-    2, 
-    0, 
-    3, 
-    2, 
-    0, 
-    0, 
-    0
-};
-
-static int64_t chunk_seeds[] = {
-    -6891848762888992262ll, 
-    1403213307165593138ll, 
-    2795686666713625419ll, 
-    2619454913059109429ll, 
-    3857584051490099048ll, 
-    7827231599277226793ll, 
-    8088936849810898404ll, 
-    -5114902250324241924ll, 
-    -3447419567763214185ll, 
-    -2386500757356489706ll, 
-    -74704388922236045ll, 
-    -2839028705456860351ll,
-    3953372026202530989ll, 
-    1118422581247290462ll, 
-    -8968695556427997921ll, 
-    9176787649488563472ll
-};
-
-
-#define SIZEOF(x) (sizeof((x)) / sizeof(*(x)))
- 
-// static_assert(SIZEOF(rotations) == 16);
-// static_assert(SIZEOF(chunk_seeds) == 16);
-// static_assert(SIZEOF(ylevels) == 16);
 
 #include <time.h>
 #include <chrono>
@@ -471,9 +411,405 @@ using namespace std::chrono;
 struct checkpoint_vars {
     unsigned long long offset;
     uint64_t elapsed_chkpoint;
+    uint64_t seeds_bytes; // length of seeds.txt at the checkpoint
 };
 
 uint64_t elapsed_chkpoint = 0;
+
+static void truncate_file(const char *path, uint64_t len) {
+    FILE *file = fopen(path, "rb");
+    if (!file) {
+        return;
+    }
+    char *buf = (char *)malloc(len ? len : 1);
+    size_t n = fread(buf, 1, len, file);
+    fclose(file);
+    file = fopen(path, "wb");
+    fwrite(buf, 1, n, file);
+    fclose(file);
+    free(buf);
+}
+
+#include <assert.h>
+
+constexpr size_t MIN_VEIN = 90;
+
+namespace validator {
+typedef struct {
+    int x, y, z;
+    bool visited;
+} Coord;
+
+typedef struct {
+    Coord *items;
+    size_t capacity;
+    size_t size;
+} Coords;
+
+typedef struct {
+    Coords coords;
+} Blob;
+
+typedef struct {
+    Blob *items;
+    size_t capacity;
+    size_t size;
+} Blobs;
+
+Coords coords_new() {
+    return Coords{(Coord *)malloc(5 * sizeof(Coord)), 5, 0};
+}
+
+Blob blob_new() {
+    return Blob{coords_new()};
+}
+
+void coords_append(Coords *coords, Coord c) {
+    if (coords->size >= coords->capacity) {
+        coords->capacity *= 2;
+        coords->items = (Coord *)realloc(coords->items, coords->capacity * sizeof(*coords->items));
+    }
+    coords->items[coords->size++] = c;
+}
+
+void coords_free(Coords *coords) {
+    free(coords->items);
+}
+
+void blobs_free(Blobs *blobs) {
+    for (size_t i = 0; i < blobs->size; i++) {
+        coords_free(&blobs->items[i].coords);
+    }
+    free(blobs->items);
+}
+
+Blobs blobs_new() {
+    return Blobs{(Blob *)malloc(5 * sizeof(Blob)), 5, 0};
+}
+
+void blobs_append(Blobs *blobs, Blob b) {
+    if (blobs->size >= blobs->capacity) {
+        blobs->capacity *= 2;
+        blobs->items = (Blob *)realloc(blobs->items, blobs->capacity * sizeof(*blobs->items));
+    }
+    blobs->items[blobs->size++] = b;
+}
+
+bool should_skip_air(RNG *rng, float discard_chance) {
+    if (discard_chance <= 0.0) {
+        return true;
+    }
+    else if (discard_chance >= 1.0) {
+        return false;
+    }
+    else {
+        bool r = rng_next_float(rng) >= discard_chance;
+        return r;
+    }
+}
+
+bool can_place(RNG *rng, int i, int y, float discard_chance) {
+    if (!true) { // assume we're in an ideal chunk where all checks pass
+        return false;
+    }
+    else if (should_skip_air(rng, discard_chance)) {
+        return true;
+    }
+    else {
+        return true;
+    }
+}
+
+const double PI = 3.1415926535897932384626;
+
+static double lerp(double p_14140_, double p_14141_, double p_14142_) {
+    return p_14141_ + p_14140_ * (p_14142_ - p_14141_);
+}
+
+bool doPlace(RNG *rng, double p_225175_, double p_225176_, double p_225177_, double p_225178_, double p_225179_, double p_225180_, int p_225181_, int p_225182_, int p_225183_, int p_225184_, int p_225185_, int *rng_calls, int size, float discard_chance, Coords *coords) {
+    int i = 0;
+    bool bitset[2048] = {0};
+
+    int j = size;
+    double adouble[64 * 4];
+
+    for(int k = 0; k < j; ++k) {
+        float f = (float)k / (float)j;
+        double d0 = lerp((double)f, p_225175_, p_225176_);
+        double d1 = lerp((double)f, p_225179_, p_225180_);
+        double d2 = lerp((double)f, p_225177_, p_225178_);
+        double d = rng_next_double(rng);
+        double d3 = d * (double)j / 16.0;
+        double d4 = ((double)(sinf((float)PI * f) + 1.0F) * d3 + 1.0) / 2.0;
+        adouble[k * 4 + 0] = d0;
+        adouble[k * 4 + 1] = d1;
+        adouble[k * 4 + 2] = d2;
+        adouble[k * 4 + 3] = d4;
+    }
+
+    for(int l3 = 0; l3 < j - 1; ++l3) {
+        if (!(adouble[l3 * 4 + 3] <= 0.0)) {
+            for(int i4 = l3 + 1; i4 < j; ++i4) {
+                if (!(adouble[i4 * 4 + 3] <= 0.0)) {
+                    double d8 = adouble[l3 * 4 + 0] - adouble[i4 * 4 + 0];
+                    double d10 = adouble[l3 * 4 + 1] - adouble[i4 * 4 + 1];
+                    double d12 = adouble[l3 * 4 + 2] - adouble[i4 * 4 + 2];
+                    double d14 = adouble[l3 * 4 + 3] - adouble[i4 * 4 + 3];
+                    if (d14 * d14 > d8 * d8 + d10 * d10 + d12 * d12) {
+                        if (d14 > 0.0) {
+                            adouble[i4 * 4 + 3] = -1.0;
+                        } else {
+                            adouble[l3 * 4 + 3] = -1.0;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    for(int j4 = 0; j4 < j; ++j4) {
+        double d9 = adouble[j4 * 4 + 3];
+        if (!(d9 < 0.0)) {
+            double d11 = adouble[j4 * 4 + 0];
+            double d13 = adouble[j4 * 4 + 1];
+            double d15 = adouble[j4 * 4 + 2];
+            int k4 = fmax(floor(d11 - d9), (double)p_225181_);
+            int l =  fmax(floor(d13 - d9), (double)p_225182_);
+            int i1 = fmax(floor(d15 - d9), (double)p_225183_);
+            int j1 = fmax(floor(d11 + d9), (double)k4);
+            int k1 = fmax(floor(d13 + d9), (double)l);
+            int l1 = fmax(floor(d15 + d9), (double)i1);
+
+            for(int i2 = k4; i2 <= j1; ++i2) {
+                double d5 = ((double)i2 + 0.5 - d11) / d9;
+                if (d5 * d5 < 1.0) {
+                    for(int j2 = l; j2 <= k1; ++j2) {
+                        double d6 = ((double)j2 + 0.5 - d13) / d9;
+                        if (d5 * d5 + d6 * d6 < 1.0) {
+                            for(int k2 = i1; k2 <= l1; ++k2) {
+                                double d7 = ((double)k2 + 0.5 - d15) / d9;
+                                if (d5 * d5 + d6 * d6 + d7 * d7 < 1.0 && !(j2 < -64 || j2 >= 300)) {
+                                    int l2 = i2 - p_225181_ + (j2 - p_225182_) * p_225184_ + (k2 - p_225183_) * p_225184_ * p_225185_;
+                                    if (!bitset[l2]) {
+                                        bitset[l2] = true;
+                                        if (can_place(rng, 1, j2, discard_chance)) {
+                                            coords_append(coords, Coord{i2, j2, k2, false});
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return i > 0;
+}
+
+void place(RNG *rng, int x, int y, int z, int size, float discard_chance, Coords *coords) {
+    int rng_calls = 0;
+    float f = rng_next_float(rng) * PI;
+    float f1 = (float)size / 8.0f;
+
+    int i = ceil(((float)size / 16.0F * 2.0F + 1.0F) / 2.0F);
+    double d0 = (double)x + sinf((double)f) * (double)f1;
+    double d1 = (double)x - sinf((double)f) * (double)f1;
+    double d2 = (double)z + cosf((double)f) * (double)f1;
+    double d3 = (double)z - cosf((double)f) * (double)f1;
+
+    int j = 2;
+    int _1 = rng_next_int(rng, 3);
+    int _2 = rng_next_int(rng, 3);
+    double d4 = (double)(y + _1 - 2);
+    double d5 = (double)(y + _2 - 2);
+    rng_calls+=2;
+    int k = x - ceil(f1) - i;
+    int l = y - 2 - i;
+    int i1 = z - ceil(f1) - i;
+    int j1 = 2 * (ceil(f1) + i);
+    int k1 = 2 * (2 + i);
+
+    bool res = doPlace(rng, d0, d1, d2, d3, d4, d5, k, l, i1, j1, k1, &rng_calls, size, discard_chance, coords);
+}
+
+Coord offset_new(int dx, int dz, int height) {
+    return Coord{dx, height, dz, false};
+}
+
+Coord get_position_standard(RNG *rng) {
+    int dx = rng_next_int(rng, 16); // spread
+    int dz = rng_next_int(rng, 16);
+
+    int i = -144;
+    int j = 16;
+    int plateau = 0;
+
+    int l = ((j-i) - plateau) / 2;
+    int i1 = (j-i) - l;
+    int height = i + rng_next_between_inclusive(rng, 0, i1) + rng_next_between_inclusive(rng, 0, l);
+
+    return offset_new(dx, dz, height);
+}
+
+void large_diamond_coords(RNG *rng, Coords *coords, uint64_t chunk_seed, Coord *ref) {
+    (void)rng_set_feature_seed(rng, chunk_seed, 20, 6);
+    if (rng_next_float(rng) < 1.0F / (float)9.0) {
+        Coord c = validator::get_position_standard(rng); // large
+        (*ref) = c;
+        place(rng, c.x, c.y, c.z, 12, 0.7, coords);
+    }
+}
+
+void medium_diamond_coords(RNG *rng, Coords *coords, uint64_t chunk_seed, Coord *ref) {
+    (void)rng_set_feature_seed(rng, chunk_seed, 19, 6);
+
+    for (int i = 0; i < 2; i++) {
+        int dx = rng_next_int(rng, 16);
+        int dz = rng_next_int(rng, 16);
+
+        int height = rng_next_between_inclusive(rng, -64, -4);
+        Coord c = Coord{dx, height, dz, false};
+        place(rng, c.x, c.y, c.z, 8, 0.5, coords);
+    }
+}
+
+void small_diamond_coords(RNG *rng, Coords *coords, uint64_t chunk_seed, Coord *ref) {
+    uint64_t feature_seed = rng_set_feature_seed(rng, chunk_seed, 18, 6);
+    for (int i = 0; i < 7; i++) {
+        Coord c = validator::get_position_standard(rng);
+        place(rng, c.x, c.y, c.z, 4, 0.5, coords);
+    }
+}
+
+void buried_diamond_coords(RNG *rng, Coords *coords, uint64_t chunk_seed, Coord *ref) {
+    (void)rng_set_feature_seed(rng, chunk_seed, 21, 6);
+
+    for (int i = 0; i < 4; i++) {
+        Coord c = validator::get_position_standard(rng);
+        place(rng, c.x, c.y, c.z, 8, 1.0, coords);
+    }
+}
+
+Coords get_positions(uint64_t chunk_seed) {
+    Coords coords = coords_new();
+    RNG rng = rng_new();
+
+    Coord ref = {0};
+    large_diamond_coords(&rng, &coords, chunk_seed, &ref);
+    small_diamond_coords(&rng, &coords, chunk_seed, &ref);
+    medium_diamond_coords(&rng, &coords, chunk_seed, &ref);
+    buried_diamond_coords(&rng, &coords, chunk_seed, &ref);
+
+    Coords final_coords = coords_new();
+    for (size_t i = 0; i < coords.size; i++) {
+        Coord *coord = &coords.items[i];
+        bool include = true;
+        for (size_t j = 0; j < final_coords.size; j++) {
+            Coord *coord2 = &final_coords.items[j];
+            if (coord->x == coord2->x && coord->y == coord2->y && coord->z == coord2->z) {
+                include = false;
+                break;
+            }
+        }
+        if (include) {
+            coords_append(&final_coords, *coord);
+        }
+    }
+
+    coords_free(&coords);
+    return final_coords;
+}
+
+void visit(Coords *all_coords, Coord c, Blob *current_blob) {
+    bool valid = false;
+    Coord *coord_ref = NULL;
+    for (size_t i = 0; i < all_coords->size; i++) {
+        Coord *co = &all_coords->items[i];
+        if (co->x == c.x && co->y == c.y && co->z == c.z) {
+            valid = true;
+            coord_ref = co;
+            break;
+        }
+    }
+    if (!valid || coord_ref == NULL) {
+        return;
+    }
+    if (coord_ref->visited) {
+        return;
+    }
+
+    coord_ref->visited = true;
+    coords_append(&current_blob->coords, c);
+
+    for (int dx = -1; dx <= 1; dx++) {
+        for (int dy = -1; dy <= 1; dy++) {
+            for (int dz = -1; dz <= 1; dz++) {
+                if (dx == 0 && dy == 0 && dz == 0) { // the stupid case
+                    continue;
+                }
+                visit(all_coords, Coord{c.x + dx, c.y + dy, c.z + dz, false}, current_blob);
+            }
+        }
+    }
+}
+
+Blobs get_blobs(Coords *coords) {
+    Blobs blobs = blobs_new();
+    for (size_t i = 0; i < coords->size; i++) {
+        Coord *c = &coords->items[i];
+        if (c->visited) {
+            continue;
+        }
+        Blob blob = blob_new();
+        visit(coords, *c, &blob);
+        blobs_append(&blobs, blob);
+    }
+    return blobs;
+}
+
+size_t count_veins(uint64_t world_seed, int32_t x, int32_t z) {
+    // assert(x % 16 == 0 && z % 16 == 0);
+    RNG rng = rng_new();
+
+    Coords final_coords = coords_new();
+    for (int dx = -16; dx <= 16; dx += 16) {
+        for (int dz = -16; dz <= 16; dz += 16) {
+            uint64_t chunk_seed = rng_set_decoration_seed(&rng, world_seed, x + dx, z + dz);
+            Coords coords = get_positions(chunk_seed);
+            for (size_t i = 0; i < coords.size; i++) {
+                Coord *c = &coords.items[i];
+                Coord nc = offset_new(c->x + dx, c->z + dz, c->y);
+                bool include = true;
+                for (size_t j = 0; j < final_coords.size; j++) {
+                    Coord *cc = &final_coords.items[j];
+                    if (nc.x == cc->x && nc.y == cc->y && nc.z == cc->z) {
+                        include = false;
+                        break;
+                    }
+                }
+                if (include) {
+                    coords_append(&final_coords, nc);
+                }
+            }
+            coords_free(&coords);
+        }
+    }
+
+    Blobs blobs = get_blobs(&final_coords);
+
+    size_t max_size = 0;
+    for (size_t i = 0; i < blobs.size; i++) {
+        Blob *blob = &blobs.items[i];
+        max_size = fmax(max_size, blob->coords.size);
+    }
+
+    coords_free(&final_coords);
+    blobs_free(&blobs);
+
+    return max_size;
+}
+} 
 
 int main(int argc, char **argv) {
 
@@ -500,6 +836,10 @@ int main(int argc, char **argv) {
         else {
 			fprintf(stderr,"Unknown parameter: %s\n", param);
         }
+    }
+    if (block_max > NUM_LAUNCHES || block_min > block_max) {
+        fprintf(stderr, "Error: need 0 <= --start <= --end <= %llu\n", (unsigned long long)NUM_LAUNCHES);
+        return 1;
     }
     uint64_t offsetStart = 0;
     //GPU Params
@@ -529,12 +869,11 @@ int main(int argc, char **argv) {
   
             }
             if(device == -5){
-                //Something has gone wrong. It pulled from BOINC, got -1. No --device parameter present.
                 fprintf(stderr, "Error: No --device parameter provided! Defaulting to device 0...\n");
                 device = 0;
             }
 		    fprintf(stderr,"stndalone gpuindex %i (aid value: %i)\n", device, aid.gpu_device_num);
-	    }   
+	    }
 
         FILE *checkpoint_data = boinc_fopen("checkpoint.txt", "rb");
         if(!checkpoint_data){
@@ -549,6 +888,7 @@ int main(int argc, char **argv) {
             (void)(fread(&data_store, sizeof(data_store), 1, checkpoint_data));
             offsetStart = data_store.offset;
             elapsed_chkpoint = data_store.elapsed_chkpoint;
+            truncate_file("seeds.txt", data_store.seeds_bytes);
             fprintf(stderr, "Checkpoint loaded, task time %d ms, seed pos: %llu\n", elapsed_chkpoint, offsetStart);
             fclose(checkpoint_data);
             boinc_end_critical_section();
@@ -561,20 +901,25 @@ int main(int argc, char **argv) {
     uint64_t checkpointTemp = 0;
     FILE* seedsout = fopen("seeds.txt", "a");
     for (uint64_t s = (uint64_t)block_min + offsetStart; s < (uint64_t)block_max; s++) {
-        //Call GPU kernel
-
-        uint32_t idx = s >> 28;
-        uint64_t chunk_seed = chunk_seeds[idx];
-        int32_t rot = rotations[idx];
-        int32_t ylevel = ylevels[idx];
-        uint64_t si = s & ((1 << 28) - 1);
-        // printf("chunk_seed: %ld rot: %d ylevel: %d si: %lu\n", chunk_seed, rot, ylevel, si);
-        kernel<<<blocks, threads>>>(blocks * threads * si, chunk_seed, rot, ylevel, results);
-
-        // kernel<<<blocks, threads>>>(blocks * threads * s, results);
+        // printf("%lu/%lu\n", s, block_max);
+        kernel<<<blocks, threads>>>(blocks * threads * s, results);
         GPU_ASSERT(cudaPeekAtLastError());
-        GPU_ASSERT(cudaDeviceSynchronize());  
-        //Check error from GPU driver, if any
+        GPU_ASSERT(cudaDeviceSynchronize());
+
+        if (result_count > NUM_RESULTS) {
+            fprintf(stderr, "Error: %llu results in launch %llu, buffer holds %d\n", result_count, (unsigned long long)s, NUM_RESULTS);
+            exit(1);
+        }
+        for (unsigned long long i = 0; i < result_count; i++){
+            Result r = results[i];
+            size_t size = validator::count_veins(r.world_seed, r.x, r.z);
+            if (size >= MIN_VEIN) {
+                fprintf(seedsout,"%lld %d %d %zu\n", r.world_seed, r.x, r.z, size);
+            }
+        }
+        result_count = 0;
+        fflush(seedsout);
+
         checkpointTemp += 1;
         #ifdef BOINC
         if(checkpointTemp >= 15 || boinc_time_to_checkpoint()){
@@ -587,8 +932,9 @@ int main(int argc, char **argv) {
             boinc_delete_file("checkpoint.txt"); // Don't touch, same func as normal fdel
             FILE *checkpoint_data = boinc_fopen("checkpoint.txt", "wb");
             struct checkpoint_vars data_store;
-            data_store.offset = s - block_min;
+            data_store.offset = s + 1 - block_min;
             data_store.elapsed_chkpoint = elapsed_chkpoint + duration.count();
+            data_store.seeds_bytes = (uint64_t)ftell(seedsout);
             fwrite(&data_store, sizeof(data_store), 1, checkpoint_data);
             fclose(checkpoint_data);
             checkpointTemp = 0;
@@ -600,17 +946,8 @@ int main(int argc, char **argv) {
         boinc_fraction_done(frac);
 
         #endif
-        for (unsigned long long i = 0; i < result_count; i++){
-            Result r = results[i];
-			fprintf(seedsout,"%lld %d %d\n", r.world_seed, r.x, r.z);
-		}
-        result_count = 0;
-		fflush(seedsout);
     }
 
-    /*
-        The end. This prints speed information to stderr.txt - which will be uploaded to the BOINC server, or it can be reviewed locally in a standsalone run.
-    */
     auto end = high_resolution_clock::now();
     auto duration = duration_cast<milliseconds>(end - start);
     checked = blocks*threads*(block_max - block_min);
@@ -620,7 +957,7 @@ int main(int argc, char **argv) {
 	double seeds_per_second = checked / ((double)duration.count()/1000.0);
 	double speedup = seeds_per_second / 199000;
 	fprintf(stderr, "seeds per second: %f\n", seeds_per_second);
-	fprintf(stderr, "speedup: %fx\n", speedup);
+	// fprintf(stderr, "speedup: %fx\n", speedup);
 
 #ifdef BOINC
     boinc_finish(0);
