@@ -37,8 +37,8 @@ struct Result {
 };
 
 #define NUM_RESULTS 5012
-__managed__ Result results[NUM_RESULTS];
-__managed__ unsigned long long int result_count = 0;
+// __managed__ Result results[NUM_RESULTS];
+// __managed__ unsigned long long int result_count = 0;
 
 typedef int8_t      i8;
 typedef uint8_t     u8;
@@ -305,7 +305,7 @@ __constant__ int32_t cmp_offsets[4][3][2] = {
     {{0, 0}, {16, 0}, {16, 16}}
 };
 
-__device__ __forceinline__ void check(uint64_t world_seed, int32_t x, int32_t z, Result *out) {
+__device__ __forceinline__ void check(uint64_t world_seed, int32_t x, int32_t z, Result *out, unsigned long long *result_count) {
     size_t count = 0;
     RNG rng = rng_new();
 
@@ -320,7 +320,7 @@ __device__ __forceinline__ void check(uint64_t world_seed, int32_t x, int32_t z,
     }
 
     if (count >= 1) {
-        unsigned long long i = atomicAdd(&result_count, 1ull);
+        unsigned long long i = atomicAdd(result_count, 1ull);
         if (i < NUM_RESULTS) {
             out[i] = {
                 world_seed,
@@ -344,7 +344,7 @@ __device__ int32_t mul128div60(int64_t a, uint64_t b) {
 #endif
 }
 
-__global__ void kernel(uint64_t s, Result *out) {
+__global__ void kernel(uint64_t s, Result *out, unsigned long long *result_count) {
     uint64_t upper60 = (uint64_t)threadIdx.x + (uint64_t)blockDim.x * (uint64_t)blockIdx.x + s;
     uint64_t world_seed = (upper60 << 4) | (CORE_CHUNK_SEED & 0xF);
 
@@ -388,7 +388,7 @@ __global__ void kernel(uint64_t s, Result *out) {
 
     uint64_t result = (a * x + b * z) & MASK60;
     if (!(result ^ target) && x < 1875000 && x > -1875000 && z < 1875000 && z > -1875000) {
-        check(world_seed, x << 4, z << 4, out);
+        check(world_seed, x << 4, z << 4, out, result_count);
         // printf("%lu %d %d\n", world_seed, x << 4, z << 4);
     }
 }
@@ -811,6 +811,50 @@ size_t count_veins(uint64_t world_seed, int32_t x, int32_t z) {
 }
 } 
 
+void run_cpu_checking(FILE *seedsout, uint64_t s, uint64_t block_min, uint64_t block_max, uint64_t& checkpointTemp, std::chrono::time_point<std::chrono::high_resolution_clock,std::chrono::high_resolution_clock::duration
+> start, unsigned long long result_count, Result *results) {
+    if (result_count > NUM_RESULTS) {
+        fprintf(stderr, "Error: %llu results in launch %llu, buffer holds %d\n", result_count, (unsigned long long)s, NUM_RESULTS);
+        exit(1);
+    }
+    for (unsigned long long i = 0; i < result_count; i++){
+        Result r = results[i];
+        size_t size = validator::count_veins(r.world_seed, r.x, r.z);
+        if (size >= MIN_VEIN) {
+            fprintf(seedsout,"%lld %d %d %zu\n", r.world_seed, r.x, r.z, size);
+        }
+    }
+    result_count = 0;
+    fflush(seedsout);
+
+    checkpointTemp += 1;
+    #ifdef BOINC
+    if(checkpointTemp >= 15 || boinc_time_to_checkpoint()){
+        //Checkpointing for BOINC
+        auto checkpoint_end = high_resolution_clock::now();
+        auto duration = duration_cast<milliseconds>(checkpoint_end - start);
+        boinc_begin_critical_section(); // Boinc should not interrupt this
+        
+        // Checkpointing section below
+        boinc_delete_file("checkpoint.txt"); // Don't touch, same func as normal fdel
+        FILE *checkpoint_data = boinc_fopen("checkpoint.txt", "wb");
+        struct checkpoint_vars data_store;
+        data_store.offset = s + 1 - block_min;
+        data_store.elapsed_chkpoint = elapsed_chkpoint + duration.count();
+        data_store.seeds_bytes = (uint64_t)ftell(seedsout);
+        fwrite(&data_store, sizeof(data_store), 1, checkpoint_data);
+        fclose(checkpoint_data);
+        checkpointTemp = 0;
+        boinc_end_critical_section();
+        boinc_checkpoint_completed(); // Checkpointing completed
+    }
+    //Update boinc client with percentage
+    double frac = (double)(s+1 - block_min) / (double)(block_max - block_min);
+    boinc_fraction_done(frac);
+
+    #endif
+}
+
 int main(int argc, char **argv) {
 
     /*
@@ -896,56 +940,36 @@ int main(int argc, char **argv) {
     #endif
     cudaSetDevice(device);
 
+    Result *results[2];
+    cudaMallocManaged(&results[0], sizeof(Result) * NUM_RESULTS);
+    cudaMallocManaged(&results[1], sizeof(Result) * NUM_RESULTS);
+    unsigned long long *result_counts[2];
+    cudaMallocManaged(&result_counts[0], sizeof(unsigned long long));
+    cudaMallocManaged(&result_counts[1], sizeof(unsigned long long));
+
     auto start = high_resolution_clock::now();
 	printf("starting...\n");
     uint64_t checkpointTemp = 0;
     FILE* seedsout = fopen("seeds.txt", "a");
-    for (uint64_t s = (uint64_t)block_min + offsetStart; s < (uint64_t)block_max; s++) {
-        // printf("%lu/%lu\n", s, block_max);
-        kernel<<<blocks, threads>>>(blocks * threads * s, results);
-        GPU_ASSERT(cudaPeekAtLastError());
-        GPU_ASSERT(cudaDeviceSynchronize());
 
-        if (result_count > NUM_RESULTS) {
-            fprintf(stderr, "Error: %llu results in launch %llu, buffer holds %d\n", result_count, (unsigned long long)s, NUM_RESULTS);
-            exit(1);
-        }
-        for (unsigned long long i = 0; i < result_count; i++){
-            Result r = results[i];
-            size_t size = validator::count_veins(r.world_seed, r.x, r.z);
-            if (size >= MIN_VEIN) {
-                fprintf(seedsout,"%lld %d %d %zu\n", r.world_seed, r.x, r.z, size);
-            }
-        }
-        result_count = 0;
-        fflush(seedsout);
+    uint64_t steps = (uint64_t)block_max - ((uint64_t)block_min + offsetStart);
+    for (uint64_t step = 0; step <= steps; step++) {
+        int cur = step % 2;
+        int prev = (step - 1) % 2;
 
-        checkpointTemp += 1;
-        #ifdef BOINC
-        if(checkpointTemp >= 15 || boinc_time_to_checkpoint()){
-            //Checkpointing for BOINC
-            auto checkpoint_end = high_resolution_clock::now();
-            auto duration = duration_cast<milliseconds>(checkpoint_end - start);
-            boinc_begin_critical_section(); // Boinc should not interrupt this
-            
-            // Checkpointing section below
-            boinc_delete_file("checkpoint.txt"); // Don't touch, same func as normal fdel
-            FILE *checkpoint_data = boinc_fopen("checkpoint.txt", "wb");
-            struct checkpoint_vars data_store;
-            data_store.offset = s + 1 - block_min;
-            data_store.elapsed_chkpoint = elapsed_chkpoint + duration.count();
-            data_store.seeds_bytes = (uint64_t)ftell(seedsout);
-            fwrite(&data_store, sizeof(data_store), 1, checkpoint_data);
-            fclose(checkpoint_data);
-            checkpointTemp = 0;
-            boinc_end_critical_section();
-            boinc_checkpoint_completed(); // Checkpointing completed
+        if (step < steps) {
+            uint64_t s = (uint64_t)block_min + offsetStart + step;
+            *result_counts[cur] = 0;
+            kernel<<<blocks, threads>>>(blocks * threads * s, results[cur], result_counts[cur]);
+            GPU_ASSERT(cudaPeekAtLastError());
         }
-        //Update boinc client with percentage
-        double frac = (double)(s+1 - block_min) / (double)(block_max - block_min);
-        boinc_fraction_done(frac);
-
-        #endif
+        if (step > 0) {
+            uint64_t s = (uint64_t)block_min + offsetStart + (step - 1);
+            run_cpu_checking(seedsout, s, block_min,block_max, checkpointTemp, start, *result_counts[prev], results[prev]); 
+        }
+        if (step < steps) {
+            cudaDeviceSynchronize();
+        }
     }
 
     auto end = high_resolution_clock::now();
