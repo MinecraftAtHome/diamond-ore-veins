@@ -941,11 +941,12 @@ int main(int argc, char **argv) {
     cudaSetDevice(device);
 
     Result *results[2];
-    cudaMallocManaged(&results[0], sizeof(Result) * NUM_RESULTS);
-    cudaMallocManaged(&results[1], sizeof(Result) * NUM_RESULTS);
     unsigned long long *result_counts[2];
-    cudaMallocManaged(&result_counts[0], sizeof(unsigned long long));
-    cudaMallocManaged(&result_counts[1], sizeof(unsigned long long));
+    // thanks for the fix Pavloh :)
+    cudaMallocHost(&results[0], sizeof(Result) * NUM_RESULTS);
+    cudaMallocHost(&results[1], sizeof(Result) * NUM_RESULTS);
+    cudaMallocHost(&result_counts[0], sizeof(unsigned long long));
+    cudaMallocHost(&result_counts[1], sizeof(unsigned long long));
 
     auto start = high_resolution_clock::now();
 	printf("starting...\n");
