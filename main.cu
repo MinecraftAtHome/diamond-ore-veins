@@ -943,10 +943,10 @@ int main(int argc, char **argv) {
     Result *results[2];
     unsigned long long *result_counts[2];
     // thanks for the fix Pavloh :)
-    cudaMallocHost(&results[0], sizeof(Result) * NUM_RESULTS);
-    cudaMallocHost(&results[1], sizeof(Result) * NUM_RESULTS);
-    cudaMallocHost(&result_counts[0], sizeof(unsigned long long));
-    cudaMallocHost(&result_counts[1], sizeof(unsigned long long));
+    GPU_ASSERT(cudaMallocHost(&results[0], sizeof(Result) * NUM_RESULTS));
+    GPU_ASSERT(cudaMallocHost(&results[1], sizeof(Result) * NUM_RESULTS));
+    GPU_ASSERT(cudaMallocHost(&result_counts[0], sizeof(unsigned long long)));
+    GPU_ASSERT(cudaMallocHost(&result_counts[1], sizeof(unsigned long long)));
 
     auto start = high_resolution_clock::now();
 	printf("starting...\n");
